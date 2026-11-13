@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bad Debt Risk Predictor — VisionQuantech</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:900px;margin:0 auto;padding:24px 16px;color:#111;line-height:1.5}
+h1{font-size:26px;margin:0 0 4px}h2{font-size:20px;margin-top:28px}
+p.sub{color:#555;margin:0 0 20px}
+label{display:block;font-weight:600;margin:14px 0 4px}
+input[type=text],input[type=number],input[type=date],textarea,select{width:100%;padding:9px 10px;border:1px solid #bbb;border-radius:6px;font:inherit;box-sizing:border-box}
+textarea{min-height:110px;font-family:ui-monospace,Menlo,monospace;font-size:13px}small{color:#666;font-weight:400}
+button{padding:10px 18px;border:0;border-radius:6px;background:#111;color:#fff;font:inherit;cursor:pointer;margin:12px 8px 0 0}
+button.secondary{background:#eee;color:#111}
+#status{color:#555;margin-top:10px}
+.card{border:1px solid #ddd;border-radius:8px;padding:14px 16px;margin:14px 0}
+.err{color:#b00020;white-space:pre-wrap}.note{color:#555;font-size:14px}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:13px;font-weight:700;color:#fff}
+.b-low{background:#2e7d32}.b-medium{background:#f9a825;color:#111}.b-high{background:#ef6c00}.b-critical{background:#b00020}
+table{border-collapse:collapse;width:100%;margin:10px 0;font-size:14px}
+th,td{border:1px solid #ddd;padding:5px 8px;text-align:left;vertical-align:top}
+th{background:#f5f5f5}pre{background:#f5f5f5;padding:10px;border-radius:6px;overflow:auto;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.grid input{width:100%}
+</style>
+</head>
+<body>
+<h1>Bad Debt Risk Predictor</h1>
+<p class="sub"><b>Scoring aid only — not a credit rating, not financial advice.</b> Enter your receivables; each debtor is scored from age, payment history, concentration and credit-limit usage, put in a risk band, and given an expected provision using <i>your</i> provision percentages.</p>
+<form id="f" onsubmit="calc();return false;">
+<label>Debtors (JSON list) * <small>JSON — each row: customer, amount, age_days, payment_history (on-time / sometimes-late / often-late / defaulted), credit_limit_usage_pct</small><textarea id="debtors">[{"customer": "OnTime Co", "amount": 100000, "age_days": 10, "payment_history": "on-time", "credit_limit_usage_pct": 40}, {"customer": "Slow Payer", "amount": 50000, "age_days": 45, "payment_history": "sometimes-late", "credit_limit_usage_pct": 80}, {"customer": "Old Debt Ltd", "amount": 80000, "age_days": 100, "payment_history": "often-late", "credit_limit_usage_pct": 95}, {"customer": "Gone Dark", "amount": 30000, "age_days": 200, "payment_history": "defaulted", "credit_limit_usage_pct": 100}]</textarea></label>
+<label>Provision % per band <small>Defaults are assumptions — change them to match your own policy.</small></label>
+<div class="grid">
+<div><label>Low %<input type="number" id="prov_low" value="2" step="0.5" min="0" max="100"></label></div>
+<div><label>Medium %<input type="number" id="prov_medium" value="5" step="0.5" min="0" max="100"></label></div>
+<div><label>High %<input type="number" id="prov_high" value="15" step="0.5" min="0" max="100"></label></div>
+<div><label>Critical %<input type="number" id="prov_critical" value="40" step="0.5" min="0" max="100"></label></div>
+</div>
+<button type="submit">Score debtors</button>
+<button type="button" class="secondary" onclick="saveInputs()">Save inputs in browser</button>
+<button type="button" class="secondary" onclick="exportCSV()">Export CSV</button>
+<button type="button" class="secondary" onclick="exportJSON()">Export JSON</button>
+</form>
+<p id="status"></p>
+<div id="out"></div>
+<script>
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function inr(v){return 'Rs.'+Number(v).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});}
+var HIST={ 'on-time':0, 'sometimes-late':10, 'often-late':25, 'defaulted':40 };
+function bucket(a){return a<=30?'0-30 days':a<=60?'31-60 days':a<=90?'61-90 days':'90+ days';}
+function agePts(a){return a<=30?0:a<=60?15:a<=90?30:45;}
+function band(s){return s<20?'Low':s<40?'Medium':s<65?'High':'Critical';}
+function analyze(){
+  var debtors;
+  try{debtors=JSON.parse(document.getElementById('debtors').value);}
+  catch(e){throw new Error('Invalid JSON in debtors: '+e.message);}
+  if(!Array.isArray(debtors)||!debtors.length) throw new Error('debtors must be a non-empty list');
+  var prov={low:Number(document.getElementById('prov_low').value),medium:Number(document.getElementById('prov_medium').value),high:Number(document.getElementById('prov_high').value),critical:Number(document.getElementById('prov_critical').value)};
+  Object.keys(prov).forEach(function(k){if(isNaN(prov[k])||prov[k]<0||prov[k]>100) throw new Error('provision % for '+k+' must be 0-100');});
+  var total=0;
+  debtors.forEach(function(d,i){
+    if(!d.customer||typeof d.customer!=='string') throw new Error('debtors['+i+'].customer must be a non-empty string');
+    if(typeof d.amount!=='number'||d.amount<0) throw new Error('debtors['+i+'].amount must be a number >= 0');
+    if(typeof d.age_days!=='number'||d.age_days<0||d.age_days>3650) throw new Error('debtors['+i+'].age_days must be 0-3650');
+    if(!(d.payment_history in HIST)) throw new Error('debtors['+i+'].payment_history must be one of: on-time, sometimes-late, often-late, defaulted');
+    if(d.credit_limit_usage_pct===undefined) d.credit_limit_usage_pct=0;
+    if(typeof d.credit_limit_usage_pct!=='number'||d.credit_limit_usage_pct<0||d.credit_limit_usage_pct>200) throw new Error('debtors['+i+'].credit_limit_usage_pct must be 0-200');
+    total+=d.amount;
+  });
+  var rows=debtors.map(function(d){
+    var score=agePts(d.age_days)+HIST[d.payment_history];
+    var share=total>0?d.amount/total*100:0;
+    if(share>20) score+=10; else if(share>10) score+=5;
+    if(d.credit_limit_usage_pct>90) score+=10; else if(d.credit_limit_usage_pct>75) score+=5;
+    score=Math.min(100,score);
+    var b=band(score), p=prov[b.toLowerCase()];
+    return {customer:d.customer,amount:d.amount,age_days:d.age_days,bucket:bucket(d.age_days),payment_history:d.payment_history,credit_limit_usage_pct:d.credit_limit_usage_pct,share_of_receivables_pct:Math.round(share*100)/100,risk_score:score,risk_band:b,provision_pct:p,expected_provision:Math.round(d.amount*p)/100};
+  });
+  rows.sort(function(a,b){return b.risk_score-a.risk_score||b.amount-a.amount;});
+  rows.forEach(function(r,i){r.collection_priority=i+1;});
+  var byBand={};
+  ['Low','Medium','High','Critical'].forEach(function(b){
+    var m=rows.filter(function(r){return r.risk_band===b;});
+    byBand[b]={count:m.length,amount:m.reduce(function(s,r){return s+r.amount;},0),expected_provision:m.reduce(function(s,r){return s+r.expected_provision;},0)};
+  });
+  return {total:total,total_prov:rows.reduce(function(s,r){return s+r.expected_provision;},0),prov:prov,rows:rows,byBand:byBand};
+}
+function badge(b){return '<span class="badge b-'+b.toLowerCase()+'">'+esc(b)+'</span>';}
+function calc(){
+  var out=document.getElementById('out');
+  try{var r=analyze();}catch(e){out.innerHTML='<p class="err">'+esc(e.message)+'</p>';return;}
+  window._last=r;
+  var h='<div class="card"><h2>Risk scoring — '+r.rows.length+' debtors</h2>';
+  h+='<p><b>Total receivables:</b> '+inr(r.total)+' &nbsp;|&nbsp; <b>Total expected provision:</b> '+inr(r.total_prov)+'</p>';
+  h+='<p><b>Provision % used:</b> Low '+r.prov.low+'%, Medium '+r.prov.medium+'%, High '+r.prov.high+'%, Critical '+r.prov.critical+'% (your inputs — defaults are assumptions).</p>';
+  h+='<h3>By risk band</h3><table><tr><th>Band</th><th>Debtors</th><th>Amount</th><th>Expected provision</th></tr>';
+  ['Low','Medium','High','Critical'].forEach(function(b){var x=r.byBand[b];h+='<tr><td>'+badge(b)+'</td><td>'+x.count+'</td><td>'+inr(x.amount)+'</td><td>'+inr(x.expected_provision)+'</td></tr>';});
+  h+='</table>';
+  h+='<h3>Collection priority (highest risk first)</h3><table><tr><th>#</th><th>Customer</th><th>Amount</th><th>Age</th><th>Bucket</th><th>History</th><th>Credit use</th><th>Score</th><th>Band</th><th>Provision</th></tr>';
+  r.rows.forEach(function(d){
+    h+='<tr><td>'+d.collection_priority+'</td><td>'+esc(d.customer)+'</td><td>'+inr(d.amount)+'</td><td>'+d.age_days+'d</td><td>'+esc(d.bucket)+'</td><td>'+esc(d.payment_history)+'</td><td>'+d.credit_limit_usage_pct+'%</td><td>'+d.risk_score+'</td><td>'+badge(d.risk_band)+'</td><td>'+inr(d.expected_provision)+'</td></tr>';
+  });
+  h+='</table>';
+  h+='<p class="note">SCORING AID ONLY — this is not a credit rating and not financial advice. Score (0–100): age 0–30d = 0, 31–60d = 15, 61–90d = 30, 90+d = 45; history on-time 0, sometimes-late 10, often-late 25, defaulted 40; share of receivables over 20% adds 10, over 10% adds 5; credit-limit usage over 90% adds 10, over 75% adds 5. Bands: 0–19 Low, 20–39 Medium, 40–64 High, 65+ Critical. Collection priority is risk score first, then amount.</p></div>';
+  out.innerHTML=h;
+  document.getElementById('status').textContent='Calculated from your inputs. Nothing was sent anywhere.';
+}
+function saveInputs(){
+  try{localStorage.setItem('bad-debt-risk-predictor-inputs',JSON.stringify({debtors:document.getElementById('debtors').value,prov_low:document.getElementById('prov_low').value,prov_medium:document.getElementById('prov_medium').value,prov_high:document.getElementById('prov_high').value,prov_critical:document.getElementById('prov_critical').value}));document.getElementById('status').textContent='Inputs saved in this browser (localStorage).';}
+  catch(e){document.getElementById('status').textContent='Could not save in this browser: '+e.message;}
+}
+function download(name,content,type){var b=new Blob([content],{type:type});var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},1000);}
+function exportCSV(){
+  var r=window._last; if(!r){document.getElementById('status').textContent='Score first, then export.';return;}
+  var lines=['priority,customer,amount,age_days,bucket,payment_history,credit_limit_usage_pct,risk_score,risk_band,provision_pct,expected_provision'];
+  r.rows.forEach(function(d){lines.push([d.collection_priority,'"'+d.customer.replace(/"/g,'""')+'"',d.amount,d.age_days,'"'+d.bucket+'"',d.payment_history,d.credit_limit_usage_pct,d.risk_score,d.risk_band,d.provision_pct,d.expected_provision].join(','));});
+  lines.push('');lines.push('total_receivables,'+r.total);lines.push('total_expected_provision,'+r.total_prov);
+  download('bad-debt-risk-predictor.csv',lines.join('\n'),'text/csv');
+}
+function exportJSON(){
+  var r=window._last; if(!r){document.getElementById('status').textContent='Score first, then export.';return;}
+  download('bad-debt-risk-predictor.json',JSON.stringify(r,null,1),'application/json');
+}
+(function(){
+  try{var s=JSON.parse(localStorage.getItem('bad-debt-risk-predictor-inputs')||'null');if(s){['debtors','prov_low','prov_medium','prov_high','prov_critical'].forEach(function(k){if(s[k]!==undefined) document.getElementById(k).value=s[k];});}}catch(e){}
+})();
+</script>
+</body>
+</html>
